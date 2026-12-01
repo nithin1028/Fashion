@@ -53,6 +53,28 @@ def predict(model: torch.nn.Module, image: np.ndarray, threshold: float = 0.5) -
     mask = (torch.sigmoid(logits) > threshold).cpu().numpy().astype(np.uint8)
     #network runs on the padded 800x800 canvas -> back to the original size
     return cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST)
+def predict_soft(model: torch.nn.Module, image: np.ndarray, threshold: float = 0.30) -> np.ndarray:
+    """Float cloth mask in [0, 1], original image size, largest component only."""
+    height, width = image.shape[:2]
+    tensor = tensor_from_rgb_image(transform(image=image)["image"])
+    tensor = torch.unsqueeze(tensor, 0).to(device)
+    with torch.no_grad():
+        logits = model(tensor)[0][0]
+    probability = torch.sigmoid(logits).cpu().numpy().astype(np.float32)
+    soft = cv2.resize(probability, (width, height), interpolation=cv2.INTER_LINEAR)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    binary = cv2.morphologyEx((soft > threshold).astype(np.uint8), cv2.MORPH_CLOSE, kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, 8)
+    if count > 1:
+        largest = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+        binary = (labels == largest).astype(np.uint8)
+    return np.clip(soft * binary, 0, 1)
+def erase_cloth(image_bgr: np.ndarray, mask: np.ndarray, dilate: int = 11, radius: int = 7) -> np.ndarray:
+    """Inpaint the region covered by the detected clothing."""
+    binary = (mask * 255).astype(np.uint8) if mask.dtype != np.uint8 else mask.copy()
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate, dilate))
+    binary = cv2.dilate(binary, kernel)
+    return cv2.inpaint(image_bgr, binary, radius, cv2.INPAINT_TELEA)
 if __name__ == "__main__":
     if not WEIGHTS.exists():
         raise FileNotFoundError(
