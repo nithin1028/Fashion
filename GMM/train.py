@@ -6,7 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from dataset import CPDataset, CPDataLoader
 from network import GMM, UnetGenerator, VGGLoss, load_checkpoint, save_checkpoint
-from visual import board_add_image, board_add_images
+from visual import board_add_image,  board_add_images
 try:
     from tensorboardX import SummaryWriter
 except ImportError:

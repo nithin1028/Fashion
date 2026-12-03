@@ -4,7 +4,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn import init
-from torchvision import models
+try:
+    from torchvision import models
+except ImportError:
+    models = None
 def weights_init_normal(m):
     classname = m.__class__.__name__
     if classname.find('Conv') != -1:
@@ -44,7 +47,7 @@ def init_weights(net, init_type='normal'):
         raise NotImplementedError('initialization method [%s] is not implemented' % init_type)
 class FeatureExtraction(nn.Module):
     def __init__(self, input_channels, output_channels, n_layers=3,
-                 norm_layer=nn.BatchNorm2d, use_dropout=False):
+                 norm_layer=nn.BatchNorm2d, use_dropout=False, last_norm=True):
         super(FeatureExtraction, self).__init__()
         downconv = nn.Conv2d(input_channels, output_channels,
                              kernel_size=4, stride=2, padding=1)
@@ -56,8 +59,9 @@ class FeatureExtraction(nn.Module):
             model += [downconv, nn.ReLU(True), norm_layer(out_cha)]
         model += [nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),
                   nn.ReLU(True), norm_layer(512)]
-        model += [nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),
-                  nn.ReLU(True), norm_layer(512)]
+        model += [nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1)]
+        if last_norm:
+            model += [nn.ReLU(True), norm_layer(512)]
         self.model = nn.Sequential(*model)
         init_weights(self.model, init_type='normal')
     def forward(self, x):
@@ -283,6 +287,8 @@ class UnetSkipConnectionBlock(nn.Module):
 class Vgg19(nn.Module):
     def __init__(self, require_grad=False):
         super(Vgg19, self).__init__()
+        if models is None:
+            raise ImportError("torchvision is required for Vgg19 / VGGLoss")
         try:
             vgg_pretrained_features = models.vgg19(
                 weights=models.VGG19_Weights.DEFAULT).features
@@ -329,13 +335,19 @@ class VGGLoss(nn.Module):
             loss += self.weights[i] * self.criterion(x_vgg[i], y_vgg[i].detach())
         return loss
 class GMM(nn.Module):
-    def __init__(self, opt):
+    def __init__(self, opt, extract_b_nc=None, last_norm=None):
         super(GMM, self).__init__()
         use_cuda = torch.cuda.is_available()
+        if extract_b_nc is None:
+            extract_b_nc = getattr(opt, 'gmm_b_nc', 3)
+        if last_norm is None:
+            last_norm = getattr(opt, 'gmm_last_norm', True)
         self.extractionA = FeatureExtraction(
-            22, output_channels=64, n_layers=3, norm_layer=nn.BatchNorm2d)
+            22, output_channels=64, n_layers=3, norm_layer=nn.BatchNorm2d,
+            last_norm=last_norm)
         self.extractionB = FeatureExtraction(
-            3, output_channels=64, n_layers=3, norm_layer=nn.BatchNorm2d)
+            extract_b_nc, output_channels=64, n_layers=3, norm_layer=nn.BatchNorm2d,
+            last_norm=last_norm)
         self.l2norm = FeatureL2Norm()
         self.correlation = FeatureCorrelation()
         self.regression = FeatureRegression(
@@ -357,9 +369,21 @@ def save_checkpoint(model, save_path):
     if directory and not os.path.exists(directory):
         os.makedirs(directory)
     torch.save(model.state_dict(), save_path)
-def load_checkpoint(model, checkpoint_path):
+def load_checkpoint(model, checkpoint_path, strict=True):
     if not os.path.exists(checkpoint_path):
         print('Checkpoint does not exist: %s' % checkpoint_path)
         return
     device = next(model.parameters()).device
-    model.load_state_dict(torch.load(checkpoint_path, map_location=device))
+    state_dict = torch.load(checkpoint_path, map_location=device)
+    if strict:
+        model.load_state_dict(state_dict)
+    else:
+        incompatible = model.load_state_dict(state_dict, strict=False)
+        non_buffer_missing = [
+            k for k in incompatible.missing_keys if not k.startswith('gridGen.')
+        ]
+        if non_buffer_missing or incompatible.unexpected_keys:
+            raise RuntimeError(
+                f'Checkpoint mismatch: missing={non_buffer_missing}, '
+                f'unexpected={incompatible.unexpected_keys}'
+            )

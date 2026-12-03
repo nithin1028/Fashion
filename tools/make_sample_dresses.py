@@ -1,24 +1,15 @@
 """Create three flat-lay sample garments so the try-on app works immediately."""
-
 from pathlib import Path
-
 import cv2
 import numpy as np
-
 OUT = Path(__file__).resolve().parent.parent / "dresses"
 OUT.mkdir(parents=True, exist_ok=True)
-
-
 def blank(width=400, height=520):
     return np.zeros((height, width, 4), np.uint8), np.zeros((height, width), np.uint8)
-
-
 def save(name, image, mask):
     image[:, :, 3] = mask
     cv2.imwrite(str(OUT / name), image)
     print(f"wrote {OUT / name}")
-
-
 def folds(image, mask, strength=18):
     height, width = mask.shape
     x = np.linspace(-1, 1, width, dtype=np.float32)[None, :]
@@ -26,8 +17,6 @@ def folds(image, mask, strength=18):
     image[:, :, :3] = np.clip(
         image[:, :, :3].astype(np.float32) * shade[:, :, None], 0, 255
     ).astype(np.uint8)
-
-
 def make_tshirt():
     image, mask = blank()
     colour = (225, 130, 55)
@@ -39,8 +28,6 @@ def make_tshirt():
     cv2.rectangle(image, (105, 300), (295, 315), (245, 180, 120), -1)
     folds(image, mask)
     save("tshirt.png", image, mask)
-
-
 def make_shirt():
     image, mask = blank()
     colour = (210, 210, 205)
@@ -53,8 +40,6 @@ def make_shirt():
         cv2.circle(image, (200, y), 6, (90, 90, 90), -1)
     folds(image, mask, 12)
     save("shirt.png", image, mask)
-
-
 def make_gown():
     image, mask = blank()
     colour = (175, 85, 165)
@@ -69,8 +54,6 @@ def make_gown():
         cv2.line(image, (x, 260), (x + (x - 200) // 4, 495), (120, 55, 115), 3)
     folds(image, mask, 22)
     save("gown.png", image, mask)
-
-
 if __name__ == "__main__":
     make_tshirt()
     make_shirt()
