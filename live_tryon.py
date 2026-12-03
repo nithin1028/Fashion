@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-
+from network import GMM, UnetGenerator, load_checkpoint
 import cv2
 import mediapipe as mp
 import numpy as np
@@ -14,18 +14,14 @@ from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
 ROOT = Path(__file__).resolve().parent
 GMM_DIR = ROOT / "GMM"
 if str(GMM_DIR) not in sys.path:
     sys.path.insert(0, str(GMM_DIR))
-
-from network import GMM, UnetGenerator, load_checkpoint  # noqa: E402
-
+  # noqa: E402
 TARGET_W = 192
 TARGET_H = 256
 POSE_RADIUS = 5
-
 # Map OpenPose 18-keypoint order to MediaPipe Pose 33-landmark indices (index 1 = Neck is computed).
 OPENPOSE_TO_MEDIAPIPE = {
     0: 0,    # Nose
@@ -46,8 +42,6 @@ OPENPOSE_TO_MEDIAPIPE = {
     16: 8,   # REar
     17: 7,   # LEar
 }
-
-
 def get_gmm_config(checkpoint_path: Path):
     if checkpoint_path.exists():
         sd = torch.load(checkpoint_path, map_location="cpu")
@@ -57,8 +51,6 @@ def get_gmm_config(checkpoint_path: Path):
         strict = "gridGen.grid_X" in sd
         return b_nc, last_norm, strict
     return 3, True, True
-
-
 def get_tom_input_nc(checkpoint_path: Path) -> int:
     if checkpoint_path.exists():
         sd = torch.load(checkpoint_path, map_location="cpu")
@@ -66,8 +58,6 @@ def get_tom_input_nc(checkpoint_path: Path) -> int:
         if w is not None and w.dim() == 4:
             return w.shape[1]
     return 26
-
-
 def load_optional_cloth_seg(weights_path: Path):
     """Load cloths_segments U-Net if both checkpoint and dependencies exist."""
     if not weights_path.exists():
@@ -79,19 +69,13 @@ def load_optional_cloth_seg(weights_path: Path):
     except Exception as exc:
         print(f"[INFO] Optional cloths_segments U-Net unavailable ({exc}); using MediaPipe segmentation.")
         return None, None
-
-
 def rgb_to_norm_tensor(rgb_uint8: np.ndarray, device: torch.device) -> torch.Tensor:
     """Convert HxWx3 uint8 RGB image to [1, 3, H, W] float tensor in [-1, 1]."""
     arr = rgb_uint8.astype(np.float32) / 127.5 - 1.0
     return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
-
-
 def mask_to_tensor(mask_01: np.ndarray, device: torch.device) -> torch.Tensor:
     """Convert HxW float/uint8 [0, 1] mask to [1, 1, H, W] float tensor."""
     return torch.from_numpy(mask_01.astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
-
-
 def load_garments(
     viton_cloth_dir: Path,
     viton_mask_dir: Path,
@@ -124,7 +108,6 @@ def load_garments(
                 "mask": mask_to_tensor(mask_rs, device),
                 "thumb": thumb,
             })
-
     if viton_cloth_dir.exists() and viton_mask_dir.exists():
         for cloth_path in sorted(viton_cloth_dir.glob("*.jpg")):
             if len(garments) >= limit:
@@ -152,8 +135,6 @@ def load_garments(
             f"No garments found in {dresses_dir} or {viton_cloth_dir}."
         )
     return garments
-
-
 def compute_person_crop_box(landmarks, frame_w: int, frame_h: int):
     """Compute a 3:4 VITON-aligned bounding box (x1, y1, x2, y2) from MediaPipe landmarks."""
     l_sho, r_sho = landmarks[11], landmarks[12]
@@ -163,18 +144,14 @@ def compute_person_crop_box(landmarks, frame_w: int, frame_h: int):
     shoulder_w = max(float(np.hypot(sx1 - sx2, sy1 - sy2)), 48.0)
     neck_x = 0.5 * (sx1 + sx2)
     neck_y = 0.5 * (sy1 + sy2)
-
     # Match median VITON test framing: shoulder_w / W ≈ 0.404, neck_y / H ≈ 0.331
     crop_w = shoulder_w / 0.404
     crop_h = crop_w * (TARGET_H / float(TARGET_W))
-
     x1 = int(round(neck_x - 0.50 * crop_w))
     y1 = int(round(neck_y - 0.331 * crop_h))
     x2 = int(round(x1 + crop_w))
     y2 = int(round(y1 + crop_h))
     return x1, y1, x2, y2
-
-
 def extract_padded_crop(img: np.ndarray, box, border_value=0):
     """Extract box (x1, y1, x2, y2) with constant padding if box extends outside img."""
     h, w = img.shape[:2]
@@ -192,39 +169,30 @@ def extract_padded_crop(img: np.ndarray, box, border_value=0):
         y1 += pad_t
         y2 += pad_t
     return img[y1:y2, x1:x2]
-
-
 def build_head_mask(landmarks, person_mask_rs: np.ndarray, box, frame_w: int, frame_h: int) -> np.ndarray:
     """Approximate the VITON head+hair mask inside the 192x256 crop."""
     x1, y1, x2, y2 = box
     bw = max(1, x2 - x1)
     bh = max(1, y2 - y1)
-
     def to_crop(lm):
         return (lm.x * frame_w - x1) * TARGET_W / bw, (lm.y * frame_h - y1) * TARGET_H / bh
-
     nx, ny = to_crop(landmarks[0])
     l_shx, l_shy = to_crop(landmarks[11])
     r_shx, r_shy = to_crop(landmarks[12])
     shoulder_y = 0.5 * (l_shy + r_shy)
     shoulder_w = max(abs(l_shx - r_shx), 24.0)
-
     # Keep person segmentation above the chin/neck, tapering inward near shoulders so collar isn't clipped flat
     chin_y = ny + 0.36 * shoulder_w
     neck_cut_y = int(np.clip(min(chin_y, shoulder_y - 0.10 * shoulder_w), 0, TARGET_H))
     head_mask = np.zeros((TARGET_H, TARGET_W), dtype=np.float32)
-
     hx_min = int(max(0, nx - 0.48 * shoulder_w))
     hx_max = int(min(TARGET_W, nx + 0.48 * shoulder_w))
     head_mask[:neck_cut_y, hx_min:hx_max] = person_mask_rs[:neck_cut_y, hx_min:hx_max]
-
     # Smooth oval for face + upper neck
     face_center = (int(np.clip(nx, 0, TARGET_W - 1)), int(np.clip(ny + 0.08 * shoulder_w, 0, TARGET_H - 1)))
     axes = (max(10, int(0.24 * shoulder_w)), max(12, int(0.36 * shoulder_w)))
     cv2.ellipse(head_mask, face_center, axes, 0, 0, 360, 1.0, -1)
     return np.clip(head_mask, 0.0, 1.0)
-
-
 def clean_person_mask(mask_full: np.ndarray) -> np.ndarray:
     """Keep only the largest connected person component to remove stray background blobs."""
     binary = (mask_full > 0.45).astype(np.uint8)
@@ -235,8 +203,6 @@ def clean_person_mask(mask_full: np.ndarray) -> np.ndarray:
     else:
         binary = binary.astype(np.float32)
     return binary
-
-
 def find_warped_garment_anchors(wm: np.ndarray):
     """Extract (r_shoulder, l_shoulder, torso_hem, torso_w, torso_h) from a 192x256 warped mask."""
     m = (wm > 0.4).astype(np.uint8)
@@ -246,7 +212,6 @@ def find_warped_garment_anchors(wm: np.ndarray):
     gy_min, gy_max = int(ys.min()), int(ys.max())
     gh = max(1, gy_max - gy_min)
     x_mid = int(np.median(xs))
-
     # Central horizontal run at x_mid ignores separated hanging sleeves
     ls_x, rs_x = [], []
     for y in range(gy_min + int(0.35 * gh), gy_min + int(0.85 * gh)):
@@ -262,28 +227,23 @@ def find_warped_garment_anchors(wm: np.ndarray):
         rs_x.append(rx)
     if not ls_x:
         return None
-
     tl = float(np.median(ls_x))
     tr = float(np.median(rs_x))
     tw = max(20.0, tr - tl)
-
     def top_y(cx):
         xa, xb = max(0, int(cx - 5)), min(TARGET_W, int(cx + 6))
         sub = m[gy_min:gy_min + int(0.4 * gh), xa:xb].max(axis=1)
         hit = np.where(sub > 0)[0]
         return float(gy_min + hit[0]) if len(hit) else float(gy_min + 0.08 * gh)
-
     gr_x = tl - 0.04 * tw
     gl_x = tr + 0.04 * tw
     gr_y = top_y(gr_x)
     gl_y = top_y(gl_x)
     g_neck = np.array([0.5 * (gr_x + gl_x), 0.5 * (gr_y + gl_y)], dtype=np.float32)
-
     xm = int(np.clip(round(0.5 * (tl + tr)), 0, TARGET_W - 1))
     torso_ys = np.where(m[:, xm] > 0)[0]
     g_hip_y = float(torso_ys[-1]) if len(torso_ys) else float(gy_max)
     g_hip = np.array([0.5 * (tl + tr), g_hip_y], dtype=np.float32)
-
     return (
         np.array([gr_x, gr_y], dtype=np.float32),
         np.array([gl_x, gl_y], dtype=np.float32),
@@ -291,8 +251,6 @@ def find_warped_garment_anchors(wm: np.ndarray):
         tw,
         max(20.0, float(np.linalg.norm(g_hip - g_neck))),
     )
-
-
 def snap_warped_to_pose(wb: np.ndarray, wm: np.ndarray, landmarks, box, fw: int, fh: int):
     """Snap GMM-warped garment onto exact live MediaPipe shoulder and torso landmarks."""
     anc = find_warped_garment_anchors(wm)
@@ -308,7 +266,6 @@ def snap_warped_to_pose(wb: np.ndarray, wm: np.ndarray, landmarks, box, fw: int,
             [(landmarks[i].x * fw - x1) * TARGET_W / bw, (landmarks[i].y * fh - y1) * TARGET_H / bh],
             dtype=np.float32,
         )
-
     p_rs, p_ls = to_crop(12), to_crop(11)
     p_rh, p_lh = to_crop(24), to_crop(23)
     sho_vec = p_ls - p_rs
@@ -321,21 +278,17 @@ def snap_warped_to_pose(wb: np.ndarray, wm: np.ndarray, landmarks, box, fw: int,
         if down[1] < 0:
             down = -down
         p_hip_mid = 0.5 * (p_rs + p_ls) + down * (1.8 * sho_w)
-
     neck_mid = 0.5 * (p_rs + p_ls)
     torso_dir = p_hip_mid - neck_mid
     torso_len = max(float(np.linalg.norm(torso_dir)), 1.2 * sho_w)
     torso_unit = torso_dir / torso_len
-
     # Lift shoulder targets slightly above joint center onto shoulder ridge and pad outward 12%
     lift = torso_unit * (0.12 * sho_w)
     dst_rs = p_rs - 0.12 * sho_vec - lift
     dst_ls = p_ls + 0.12 * sho_vec - lift
     dst_neck = 0.5 * (dst_rs + dst_ls)
-
     dst_th = np.clip((g_th / max(1.0, g_tw)) * (sho_w * 1.18), 0.72 * torso_len, 1.18 * torso_len)
     dst_hip = dst_neck + torso_unit * dst_th
-
     src_tri = np.array([g_rs, g_ls, g_hip], dtype=np.float32)
     dst_tri = np.array([dst_rs, dst_ls, dst_hip], dtype=np.float32)
     mat = cv2.getAffineTransform(src_tri, dst_tri)
@@ -348,8 +301,6 @@ def snap_warped_to_pose(wb: np.ndarray, wm: np.ndarray, landmarks, box, fw: int,
         borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
     )
     return wb_out, wm_out
-
-
 def build_agnostic_representation(
     frame_bgr: np.ndarray,
     person_mask_full: np.ndarray,
@@ -374,12 +325,10 @@ def build_agnostic_representation(
     pm_crop = extract_padded_crop(person_mask_full, box, border_value=0.0)
     pm_rs = cv2.resize(pm_crop, (TARGET_W, TARGET_H), interpolation=cv2.INTER_LINEAR)
     pm_bin = (pm_rs > 0.45).astype(np.float32)
-
     # 1. Blurred body shape (1 channel), matching GMM/dataset.py
     shape_small = cv2.resize(pm_bin, (TARGET_W // 16, TARGET_H // 16), interpolation=cv2.INTER_LINEAR)
     shape_blur = cv2.resize(shape_small, (TARGET_W, TARGET_H), interpolation=cv2.INTER_LINEAR)
     shape_t = torch.from_numpy(shape_blur * 2.0 - 1.0).unsqueeze(0).to(device)
-
     # 2. Head image (3 channels): im * phead - (1 - phead)
     phead_np = build_head_mask(landmarks, pm_bin, box, frame_w, frame_h)
     if cloth_seg_mask_full is not None:
@@ -388,7 +337,6 @@ def build_agnostic_representation(
         phead_np = phead_np * (1.0 - (cm_rs > 0.5).astype(np.float32))
     phead_t = torch.from_numpy(phead_np).unsqueeze(0).to(device)
     im_h = im * phead_t - (1.0 - phead_t)
-
     # 3. 18-channel OpenPose keypoint heatmap
     keypoints = {}
     for op_idx, mp_idx in OPENPOSE_TO_MEDIAPIPE.items():
@@ -401,7 +349,6 @@ def build_agnostic_representation(
         neck_x = (0.5 * (landmarks[11].x + landmarks[12].x) * frame_w - x1) * TARGET_W / bw
         neck_y = (0.5 * (landmarks[11].y + landmarks[12].y) * frame_h - y1) * TARGET_H / bh
         keypoints[1] = (neck_x, neck_y)
-
     pose_map = np.full((18, TARGET_H, TARGET_W), -1.0, dtype=np.float32)
     r = POSE_RADIUS
     for idx in range(18):
@@ -419,8 +366,6 @@ def build_agnostic_representation(
     # Keep original sharp head/face untouched while allowing garment on torso/arms
     head_excl_mask = np.clip(1.0 - phead_np, 0.0, 1.0)
     return agnostic, head_excl_mask
-
-
 def run_gmm_tom(gmm, tom, agnostic, garment, gmm_b_nc: int, tom_in_nc: int):
     """Run GMM -> Warped Garment/Mask -> TOM -> Final Try-On tensor."""
     cloth = garment["cloth"]
@@ -464,7 +409,6 @@ def run_gmm_tom(gmm, tom, agnostic, garment, gmm_b_nc: int, tom_in_nc: int):
         comp_m,
     )
 
-
 def blend_tryon_onto_frame(
     frame_bgr: np.ndarray,
     tryon_bgr_192x256: np.ndarray,
@@ -478,33 +422,26 @@ def blend_tryon_onto_frame(
     x1, y1, x2, y2 = box
     bw = max(1, x2 - x1)
     bh = max(1, y2 - y1)
-
     # Erode warped mask by 2px to remove white flat-lay edge halo, then feather softly
     wm_eroded = cv2.erode((warped_mask_192x256 > 0.45).astype(np.float32), np.ones((3, 3), np.uint8), iterations=2)
     garment_alpha = np.clip(wm_eroded * np.clip(comp_mask_192x256 * 1.25, 0.0, 1.0), 0.0, 1.0)
     alpha_192 = np.clip(garment_alpha * head_excl_mask_192x256, 0.0, 1.0)
     alpha_192 = cv2.GaussianBlur(alpha_192.astype(np.float32), (5, 5), 0)
-
     tryon_resized = cv2.resize(tryon_bgr_192x256, (bw, bh), interpolation=cv2.INTER_LINEAR)
     alpha_resized = cv2.resize(alpha_192, (bw, bh), interpolation=cv2.INTER_LINEAR)[:, :, None]
-
     # Clip region to visible frame bounds
     fx1, fy1 = max(0, x1), max(0, y1)
     fx2, fy2 = min(w, x2), min(h, y2)
     if fx1 >= fx2 or fy1 >= fy2:
         return frame_bgr
-
     cx1, cy1 = fx1 - x1, fy1 - y1
     cx2, cy2 = cx1 + (fx2 - fx1), cy1 + (fy2 - fy1)
-
     out = frame_bgr.copy()
     roi = out[fy1:fy2, fx1:fx2].astype(np.float32)
     fg = tryon_resized[cy1:cy2, cx1:cx2].astype(np.float32)
     a = alpha_resized[cy1:cy2, cx1:cx2]
     out[fy1:fy2, fx1:fx2] = np.clip(a * fg + (1.0 - a) * roi, 0, 255).astype(np.uint8)
     return out
-
-
 class AsyncTryOnWorker:
     """Run GMM + TOM asynchronously so the camera UI stays responsive on CPU."""
 
@@ -545,13 +482,10 @@ class AsyncTryOnWorker:
             )
             with self.lock:
                 self.latest_result = (tryon_bgr, warped_bgr, warped_m, comp_m, torso_mask, box, garment_idx)
-
     def close(self):
         self.stop_flag = True
         self.event.set()
         self.thread.join(timeout=1.0)
-
-
 def draw_ui(frame: np.ndarray, garments, selected_idx: int, pose_ok: bool, fps: float, warped_bgr=None):
     """Draw clickable garment thumbnails and status HUD."""
     thumb_rects = []
@@ -568,7 +502,6 @@ def draw_ui(frame: np.ndarray, garments, selected_idx: int, pose_ok: bool, fps: 
         cv2.putText(frame, str(i + 1), (x + 4, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
         thumb_rects.append((x, y, x + th_w, y + th_h, i))
         x += th_w + 8
-
     if warped_bgr is not None:
         inset = cv2.resize(warped_bgr, (96, 128))
         ih, iw = inset.shape[:2]
@@ -585,8 +518,6 @@ def draw_ui(frame: np.ndarray, garments, selected_idx: int, pose_ok: bool, fps: 
     cv2.rectangle(frame, (0, frame.shape[0] - 28), (frame.shape[1], frame.shape[0]), (20, 20, 20), -1)
     cv2.putText(frame, hud, (10, frame.shape[0] - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 240, 240), 1)
     return thumb_rects
-
-
 def parse_args():
     parser = argparse.ArgumentParser(description="Live Virtual Try-On (MediaPipe + GMM + TOM)")
     parser.add_argument("--camera", type=int, default=0, help="Webcam device index")
@@ -601,19 +532,15 @@ def parse_args():
     parser.add_argument("--no_flip", action="store_true", help="Disable horizontal mirror flip on webcam")
     parser.add_argument("--sync", action="store_true", help="Run GMM+TOM synchronously instead of background thread")
     return parser.parse_args()
-
-
 def main():
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[INFO] Using device: {device}")
-
     gmm_ckpt = Path(args.gmm_ckpt)
     tom_ckpt = Path(args.tom_ckpt)
     pose_model_path = Path(args.pose_model)
     if not pose_model_path.exists():
         raise FileNotFoundError(f"Pose model not found: {pose_model_path}")
-
     gmm_b_nc, gmm_last_norm, gmm_strict = get_gmm_config(gmm_ckpt)
     gmm = GMM(
         SimpleNamespace(fine_height=TARGET_H, fine_width=TARGET_W, grid_size=5),
@@ -622,14 +549,11 @@ def main():
     ).to(device)
     load_checkpoint(gmm, str(gmm_ckpt), strict=gmm_strict)
     gmm.eval()
-
     tom_in_nc = get_tom_input_nc(tom_ckpt)
     tom = UnetGenerator(tom_in_nc, 4, 6, ngf=64, norm_layer=nn.InstanceNorm2d).to(device)
     load_checkpoint(tom, str(tom_ckpt))
     tom.eval()
-
     seg_model, predict_soft_fn = load_optional_cloth_seg(Path(args.seg_ckpt))
-
     garments = load_garments(
         GMM_DIR / "data" / "test" / "cloth",
         GMM_DIR / "data" / "test" / "cloth-mask",
@@ -639,12 +563,10 @@ def main():
     )
     selected_idx = max(0, min(args.dress_idx, len(garments) - 1))
     print(f"[INFO] Loaded {len(garments)} garments. Starting with '{garments[selected_idx]['name']}'.")
-
     BaseOptions = mp.tasks.BaseOptions
     PoseLandmarker = mp.tasks.vision.PoseLandmarker
     PoseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
     RunningMode = mp.tasks.vision.RunningMode
-
     # Offline single-image test mode
     if args.image:
         frame = cv2.imread(args.image)
@@ -677,7 +599,6 @@ def main():
             cv2.imwrite(args.output, out)
             print(f"[INFO] Saved try-on image to {args.output}")
         return
-
     # Live webcam mode
     cap = cv2.VideoCapture(args.camera)
     if not cap.isOpened():
@@ -694,20 +615,16 @@ def main():
         min_tracking_confidence=0.5,
         output_segmentation_masks=True,
     )
-
     state = {"selected_idx": selected_idx, "rects": [], "show_warp": True}
-
     def on_mouse(event, mx, my, flags, param):
         if event == cv2.EVENT_LBUTTONDOWN:
             for rx1, ry1, rx2, ry2, idx in state["rects"]:
                 if rx1 <= mx <= rx2 and ry1 <= my <= ry2:
                     state["selected_idx"] = idx
                     break
-
     win_name = "FashionNet Live Virtual Try-On"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.setMouseCallback(win_name, on_mouse)
-
     worker = None if args.sync else AsyncTryOnWorker(gmm, tom, gmm_b_nc, tom_in_nc)
     smooth_box = None
     last_ts = -1
@@ -802,7 +719,5 @@ def main():
             worker.close()
         cap.release()
         cv2.destroyAllWindows()
-
-
 if __name__ == "__main__":
     main()
