@@ -1,4 +1,5 @@
-"""Create three flat-lay sample garments so the try-on app works immediately."""
+#@ Dataset copyright
+# T G NITHIN
 from pathlib import Path
 import cv2
 import numpy as np

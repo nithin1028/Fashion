@@ -178,3 +178,5 @@ if __name__ == '__main__':
     first_batch = data_loader.next_batch()
     print({k: tuple(v.shape) for k, v in first_batch.items()
            if isinstance(v, torch.Tensor)})
+#@ Dataset copyright
+# T G NITHIN
