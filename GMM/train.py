@@ -4,6 +4,9 @@ import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from dataset import CPDataset, CPDataLoader
+from network import GMM, UnetGenerator, VGGLoss, load_checkpoint, save_checkpoint
+from visual import board_add_image, board_add_images
 try:
     from tensorboardX import SummaryWriter
 except ImportError:
@@ -22,9 +25,6 @@ except ImportError:
             pass
         def close(self):
             pass
-from dataset import CPDataset, CPDataLoader
-from network import GMM, UnetGenerator, VGGLoss, load_checkpoint, save_checkpoint
-from visual import board_add_image, board_add_images
 def get_opt():
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", default="GMM")

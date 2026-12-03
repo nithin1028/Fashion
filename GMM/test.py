@@ -7,7 +7,23 @@ import os
 import time
 from dataset import CPDataset, CPDataLoader
 from network import GMM, UnetGenerator, load_checkpoint
-from tensorboardX import SummaryWriter
+try:
+    from tensorboardX import SummaryWriter
+except ImportError:
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError:
+        class SummaryWriter(object):
+            def __init__(self, log_dir=None):
+                self.log_dir = log_dir or 'tensorboard'
+                if not os.path.exists(self.log_dir):
+                    os.makedirs(self.log_dir)
+            def add_scalar(self, *args, **kwargs):
+                pass
+            def add_image(self, *args, **kwargs):
+                pass
+            def close(self):
+                pass
 from visual import board_add_image, board_add_images, save_images
 def get_opt():
     parser = argparse.ArgumentParser()
@@ -30,8 +46,12 @@ def get_opt():
     parser.add_argument("--shuffle", action='store_true', help='shuffle input data')
     opt = parser.parse_args()
     return opt
-def test_gmm(opt, test_loader, model, board):
-    model.cuda()
+def get_device(opt):
+    if opt.gpu_ids != '' and torch.cuda.is_available():
+        return torch.device('cuda')
+    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+def test_gmm(opt, test_loader, model, board, device):
+    model.to(device)
     model.eval()
     base_name = os.path.basename(opt.checkpoint)
     save_dir = os.path.join(opt.result_dir, base_name, opt.datamode)
@@ -46,19 +66,19 @@ def test_gmm(opt, test_loader, model, board):
     for step, inputs in enumerate(test_loader.data_loader):
         iter_start_time = time.time()
         c_names = inputs['c_name']
-        im = inputs['image'].cuda()
-        im_pose = inputs['pose_image'].cuda()
-        im_h = inputs['head'].cuda()
-        shape = inputs['shape'].cuda()
-        agnostic = inputs['agnostic'].cuda()
-        c = inputs['cloth'].cuda()
-        cm = inputs['cloth_mask'].cuda()
-        im_c =  inputs['parse_cloth'].cuda()
-        im_g = inputs['grid_image'].cuda()  
+        im = inputs['image'].to(device)
+        im_pose = inputs['pose_image'].to(device)
+        im_h = inputs['head'].to(device)
+        shape = inputs['shape'].to(device)
+        agnostic = inputs['agnostic'].to(device)
+        c = inputs['cloth'].to(device)
+        cm = inputs['cloth_mask'].to(device)
+        im_c =  inputs['parse_cloth'].to(device)
+        im_g = inputs['grid_image'].to(device)  
         grid, theta = model(agnostic, c)
-        warped_cloth = F.grid_sample(c, grid, padding_mode='border')
-        warped_mask = F.grid_sample(cm, grid, padding_mode='zeros')
-        warped_grid = F.grid_sample(im_g, grid, padding_mode='zeros')
+        warped_cloth = F.grid_sample(c, grid, padding_mode='border', align_corners=False)
+        warped_mask = F.grid_sample(cm, grid, padding_mode='zeros', align_corners=False)
+        warped_grid = F.grid_sample(im_g, grid, padding_mode='zeros', align_corners=False)
         visuals = [ [im_h, shape, im_pose], 
                    [c, warped_cloth, im_c], 
                    [warped_grid, (warped_cloth+im)*0.5, im]]
@@ -68,8 +88,8 @@ def test_gmm(opt, test_loader, model, board):
             board_add_images(board, 'combine', visuals, step+1)
             t = time.time() - iter_start_time
             print('step: %8d, time: %.3f' % (step+1, t), flush=True)
-def test_tom(opt, test_loader, model, board):
-    model.cuda()
+def test_tom(opt, test_loader, model, board, device):
+    model.to(device)
     model.eval()
     
     base_name = os.path.basename(opt.checkpoint)
@@ -84,19 +104,23 @@ def test_tom(opt, test_loader, model, board):
         iter_start_time = time.time()
         
         im_names = inputs['im_name']
-        im = inputs['image'].cuda()
+        im = inputs['image'].to(device)
         im_pose = inputs['pose_image']
         im_h = inputs['head']
         shape = inputs['shape']
 
-        agnostic = inputs['agnostic'].cuda()
-        c = inputs['cloth'].cuda()
-        cm = inputs['cloth_mask'].cuda()
-        
-        outputs = model(torch.cat([agnostic, c],1))
+        agnostic = inputs['agnostic'].to(device)
+        c = inputs['cloth'].to(device)
+        cm = inputs['cloth_mask'].to(device)
+
+        in_channels = model.model.model[0].in_channels
+        if in_channels == 26:
+            outputs = model(torch.cat([agnostic, c, cm], 1))
+        else:
+            outputs = model(torch.cat([agnostic, c], 1))
         p_rendered, m_composite = torch.split(outputs, 3,1)
-        p_rendered = F.tanh(p_rendered)
-        m_composite = F.sigmoid(m_composite)
+        p_rendered = torch.tanh(p_rendered)
+        m_composite = torch.sigmoid(m_composite)
         p_tryon = c * m_composite + p_rendered * (1 - m_composite)
 
         visuals = [ [im_h, shape, im_pose], 
@@ -108,10 +132,18 @@ def test_tom(opt, test_loader, model, board):
             board_add_images(board, 'combine', visuals, step+1)
             t = time.time() - iter_start_time
             print('step: %8d, time: %.3f' % (step+1, t), flush=True)
+def get_tom_input_nc(checkpoint_path):
+    if checkpoint_path and os.path.exists(checkpoint_path):
+        state_dict = torch.load(checkpoint_path, map_location='cpu')
+        first_weight = state_dict.get('model.model.0.weight')
+        if first_weight is not None and first_weight.dim() == 4:
+            return first_weight.shape[1]
+    return 25
 def main():
     opt = get_opt()
     print(opt)
     print("Start to test stage: %s, named: %s!" % (opt.stage, opt.name)) 
+    device = get_device(opt)
     train_dataset = CPDataset(opt)
     train_loader = CPDataLoader(opt, train_dataset)
     if not os.path.exists(opt.tensorboard_dir):
@@ -121,12 +153,13 @@ def main():
         model = GMM(opt)
         load_checkpoint(model, opt.checkpoint)
         with torch.no_grad():
-            test_gmm(opt, train_loader, model, board)
+            test_gmm(opt, train_loader, model, board, device)
     elif opt.stage == 'TOM':
-        model = UnetGenerator(25, 4, 6, ngf=64, norm_layer=nn.InstanceNorm2d)
+        input_nc = get_tom_input_nc(opt.checkpoint)
+        model = UnetGenerator(input_nc, 4, 6, ngf=64, norm_layer=nn.InstanceNorm2d)
         load_checkpoint(model, opt.checkpoint)
         with torch.no_grad():
-            test_tom(opt, train_loader, model, board)
+            test_tom(opt, train_loader, model, board, device)
     else:
         raise NotImplementedError('Model [%s] is not implemented' % opt.stage)
   
