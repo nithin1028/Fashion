@@ -1,6 +1,6 @@
 .venv
 models
-cloths_segments/__pycache__
+__pycache__/
 .env
 train
 train.csv 
@@ -12,3 +12,9 @@ prediction
 models
 predictions
 GMM/data
+GMM/result
+GMM/tensorboard
+result/
+data/
+tensorboard/
+stage2

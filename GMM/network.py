@@ -229,11 +229,11 @@ class UnetGenerator(nn.Module):
         unet_block = UnetSkipConnectionBlock(
             ngf * 4, ngf * 8, input_nc=None, submodule=unet_block, norm_layer=norm_layer)
         unet_block = UnetSkipConnectionBlock(
-            ngf * 2, ngf * 8, input_nc=None, submodule=unet_block, norm_layer=norm_layer)
+            ngf * 2, ngf * 4, input_nc=None, submodule=unet_block, norm_layer=norm_layer)
         unet_block = UnetSkipConnectionBlock(
-            ngf, ngf * 8, input_nc=None, submodule=unet_block, norm_layer=norm_layer)
+            ngf, ngf * 2, input_nc=None, submodule=unet_block, norm_layer=norm_layer)
         unet_block = UnetSkipConnectionBlock(
-            output_nc, ngf * 8, input_nc=None, submodule=unet_block,
+            output_nc, ngf, input_nc=input_nc, submodule=unet_block,
             outermost=True, norm_layer=norm_layer)
         self.model = unet_block
     def forward(self, input):
@@ -253,23 +253,24 @@ class UnetSkipConnectionBlock(nn.Module):
         downnorm = norm_layer(inner_nc)
         uprelu = nn.ReLU(True)
         upnorm = norm_layer(outer_nc)
+        upsample = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
         if outermost:
-            upconv = nn.ConvTranspose2d(inner_nc * 2, outer_nc,
-                                        kernel_size=4, stride=2, padding=1)
+            upconv = nn.Conv2d(inner_nc * 2, outer_nc,
+                               kernel_size=3, stride=1, padding=1)
             down = [downconv]
-            up = [uprelu, upconv, nn.Tanh()]
+            up = [uprelu, upsample, upconv]
             model = down + [submodule] + up
         elif innermost:
-            upconv = nn.ConvTranspose2d(inner_nc, outer_nc, kernel_size=4,
-                                        stride=2, padding=1, bias=use_bias)
+            upconv = nn.Conv2d(inner_nc, outer_nc, kernel_size=3,
+                               stride=1, padding=1, bias=use_bias)
             down = [downrelu, downconv]
-            up = [uprelu, upconv, upnorm]
+            up = [uprelu, upsample, upconv, upnorm]
             model = down + up
         else:
-            upconv = nn.ConvTranspose2d(inner_nc * 2, outer_nc, kernel_size=4,
-                                        stride=2, padding=1, bias=use_bias)
+            upconv = nn.Conv2d(inner_nc * 2, outer_nc, kernel_size=3,
+                               stride=1, padding=1, bias=use_bias)
             down = [downrelu, downconv, downnorm]
-            up = [uprelu, upconv, upnorm]
+            up = [uprelu, upsample, upconv, upnorm]
             if use_dropout:
                 model = down + [submodule] + up + [nn.Dropout(0.5)]
             else:
