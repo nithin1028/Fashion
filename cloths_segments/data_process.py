@@ -17,7 +17,6 @@ class SegmenatationDataset(Dataset):
     def __len__(self)->int:
         return self.length
     def __getitem__(self,idx:int)->Dict[str,Any]:
-        #one corrupt/unreadable image must not kill the whole epoch
         last_error=None
         for _ in range(min(10,len(self.samples))):
             i=idx%len(self.samples)

@@ -9,7 +9,6 @@ imageProcessing
 settings
 processed
 prediction
-models
 predictions
 GMM/data
 GMM/result
