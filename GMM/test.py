@@ -75,7 +75,8 @@ def test_gmm(opt, test_loader, model, board, device):
         cm = inputs['cloth_mask'].to(device)
         im_c =  inputs['parse_cloth'].to(device)
         im_g = inputs['grid_image'].to(device)  
-        grid, theta = model(agnostic, c)
+        in_b = model.extractionB.model[0].in_channels
+        grid, theta = model(agnostic, cm if in_b == 1 else c)
         warped_cloth = F.grid_sample(c, grid, padding_mode='border', align_corners=False)
         warped_mask = F.grid_sample(cm, grid, padding_mode='zeros', align_corners=False)
         warped_grid = F.grid_sample(im_g, grid, padding_mode='zeros', align_corners=False)
@@ -132,6 +133,15 @@ def test_tom(opt, test_loader, model, board, device):
             board_add_images(board, 'combine', visuals, step+1)
             t = time.time() - iter_start_time
             print('step: %8d, time: %.3f' % (step+1, t), flush=True)
+def get_gmm_config(checkpoint_path):
+    if checkpoint_path and os.path.exists(checkpoint_path):
+        state_dict = torch.load(checkpoint_path, map_location='cpu')
+        w_b = state_dict.get('extractionB.model.0.weight')
+        extract_b_nc = w_b.shape[1] if (w_b is not None and w_b.dim() == 4) else 3
+        last_norm = 'extractionA.model.17.weight' in state_dict
+        strict = 'gridGen.grid_X' in state_dict
+        return extract_b_nc, last_norm, strict
+    return 3, True, True
 def get_tom_input_nc(checkpoint_path):
     if checkpoint_path and os.path.exists(checkpoint_path):
         state_dict = torch.load(checkpoint_path, map_location='cpu')
@@ -150,8 +160,9 @@ def main():
         os.makedirs(opt.tensorboard_dir)
     board = SummaryWriter(log_dir = os.path.join(opt.tensorboard_dir, opt.name))
     if opt.stage == 'GMM':
-        model = GMM(opt)
-        load_checkpoint(model, opt.checkpoint)
+        extract_b_nc, last_norm, strict = get_gmm_config(opt.checkpoint)
+        model = GMM(opt, extract_b_nc=extract_b_nc, last_norm=last_norm)
+        load_checkpoint(model, opt.checkpoint, strict=strict)
         with torch.no_grad():
             test_gmm(opt, train_loader, model, board, device)
     elif opt.stage == 'TOM':
